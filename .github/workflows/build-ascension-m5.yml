@@ -1,0 +1,56 @@
+name: Build ASCENSION M5 Windows Installer
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: ascension40_m5
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Install build dependencies
+        run: |
+          python -m pip install -r requirements-build.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Test application source
+        run: |
+          python -m py_compile command_center.py foundation_native.py intelligence.py test_foundation.py test_intelligence.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python command_center.py --self-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python test_intelligence.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build standalone Windows app
+        run: |
+          python -m PyInstaller --noconfirm --clean --onefile --windowed --collect-submodules pycaw --name CommandCenterAscension --icon command_center.ico --distpath dist --workpath build command_center.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $p = Start-Process -FilePath (Resolve-Path 'dist\CommandCenterAscension.exe') -ArgumentList '--self-test' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Frozen executable self-test failed: $($p.ExitCode)" }
+      - name: Compile per-user installer
+        run: |
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (!(Test-Path $iscc)) { $iscc = Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe' }
+          if (!(Test-Path $iscc)) { throw 'Inno Setup compiler not found on runner' }
+          & $iscc CommandCenter.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $setup = 'output\CommandCenter-Ascension-M5-Setup-4.0.0-x64.exe'
+          if (!(Test-Path $setup)) { throw 'Installer missing' }
+          $hash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  CommandCenter-Ascension-M5-Setup-4.0.0-x64.exe" | Set-Content -Encoding ascii output\SHA256.txt
+          python -m pip freeze | Set-Content -Encoding ascii output\build-dependencies.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ASCENSION-M5-Windows-x64
+          path: ascension40_m5/output/
+          if-no-files-found: error
+          retention-days: 14
