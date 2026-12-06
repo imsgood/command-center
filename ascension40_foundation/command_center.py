@@ -187,6 +187,87 @@ def blend(a,b,t):
     return '#'+''.join(f'{round(int(a[i:i+2],16)*(1-t)+int(b[i:i+2],16)*t):02x}' for i in (1,3,5))
 
 
+def shape_popup(window,width,height):
+    """Windows borderless popup clipping; the canvas is the cross-platform fallback."""
+    if not WIN:return
+    try:
+        import ctypes as C
+        from ctypes import wintypes as W
+        u=C.windll.user32;g=C.windll.gdi32
+        u.GetAncestor.argtypes=[W.HWND,W.UINT];u.GetAncestor.restype=W.HWND
+        u.SetWindowRgn.argtypes=[W.HWND,W.HANDLE,W.BOOL];u.SetWindowRgn.restype=C.c_int
+        g.CreateRoundRectRgn.argtypes=[C.c_int]*6;g.CreateRoundRectRgn.restype=W.HANDLE
+        g.DeleteObject.argtypes=[W.HANDLE];g.DeleteObject.restype=W.BOOL
+        hwnd=u.GetAncestor(window.winfo_id(),2);region=g.CreateRoundRectRgn(0,0,width+1,height+1,28,28)
+        if region and not u.SetWindowRgn(hwnd,region,True):g.DeleteObject(region)
+    except (OSError,AttributeError,tk.TclError):pass
+
+
+def wheel_steps(e):
+    if getattr(e,'num',None)==4:return -1
+    if getattr(e,'num',None)==5:return 1
+    delta=getattr(e,'delta',0)
+    return -delta/(120 if WIN or abs(delta)>=120 else 1)
+
+
+class SmoothScroll:
+    """Pixel scroll with a short eased landing; no idle animation loop."""
+    def __init__(self,canvas):
+        self.canvas=canvas;self.job=None;self.target=None;canvas.configure(yscrollincrement=1)
+        canvas.bind('<Destroy>',lambda e:self.cancel(),add='+')
+    def cancel(self):
+        if self.job:
+            try:self.canvas.after_cancel(self.job)
+            except tk.TclError:pass
+        self.job=None;self.target=None
+    def extent(self):
+        c=self.canvas;region=c.tk.splitlist(c.cget('scrollregion'))
+        total=max(1,float(region[3])-float(region[1])) if len(region)==4 else 1
+        return total,max(0,total-c.winfo_height())
+    def direct(self,*args):
+        self.cancel();self.canvas.yview(*args)
+    def wheel(self,steps):
+        c=self.canvas;total,maximum=self.extent();current=c.yview()[0]*total
+        target=max(0,min(maximum,(self.target if self.target is not None else current)+steps*92));self.cancel();self.target=target;t0=time.monotonic()
+        def tick():
+            self.job=None
+            if not c.winfo_exists():return
+            total,maximum=self.extent();goal=min(maximum,target);t=min(1,(time.monotonic()-t0)/.22) if motion_allowed(c) else 1
+            pos=current+(goal-current)*(1-(1-t)**3);c.yview_moveto(max(0,min(maximum,pos))/total)
+            if t<1 and maximum>0:self.job=c.after(16,tick)
+            else:self.target=None
+        tick()
+
+
+class RoundedScrollbar(tk.Canvas):
+    """Slim, keyboard-accessible thumb; dragging bypasses easing."""
+    def __init__(self,parent,command):
+        super().__init__(parent,bg=parent.cget('bg'),width=14,highlightthickness=0,bd=0,takefocus=1)
+        self.command=command;self.first=0.;self.last=1.;self.drag=None;self.hot=False
+        self.bind('<Configure>',lambda e:self.paint());self.bind('<Enter>',lambda e:self.hover(True));self.bind('<Leave>',lambda e:self.hover(False));self.bind('<FocusIn>',lambda e:self.paint());self.bind('<FocusOut>',lambda e:self.paint());self.bind('<Button-1>',self.press);self.bind('<B1-Motion>',self.move);self.bind('<ButtonRelease-1>',self.release)
+        self.bind('<Up>',lambda e:self.key(-1));self.bind('<Down>',lambda e:self.key(1));self.bind('<Prior>',lambda e:self.key(-1,'pages'));self.bind('<Next>',lambda e:self.key(1,'pages'));self.bind('<Home>',lambda e:self.jump(0));self.bind('<End>',lambda e:self.jump(1))
+    def set(self,first,last):self.first=float(first);self.last=float(last);self.paint()
+    def geometry_thumb(self):
+        track=max(1,self.winfo_height()-12);size=min(track,max(30,track*(self.last-self.first)));span=max(0,track-size);start=6+span*self.first/max(1e-8,1-(self.last-self.first));return start,size,span
+    def paint(self):
+        self.delete('all');h=self.winfo_height();x=self.winfo_width()/2
+        if self.last-self.first>=.999 or h<16:return
+        start,size,_=self.geometry_thumb();self.create_line(x,6,x,h-6,fill='#202020',width=4,capstyle='round');self.create_line(x,start+4,x,start+size-4,fill='#858585' if self.hot or self.drag is not None or self.focus_get() is self else '#545454',width=7,capstyle='round')
+    def hover(self,on):self.hot=on;self.paint()
+    def press(self,e):
+        self.focus_set();start,size,span=self.geometry_thumb()
+        if span<=0:return 'break'
+        self.drag=e.y-start if start<=e.y<=start+size else size/2;self.move(e);return 'break'
+    def move(self,e):
+        if self.drag is None:return 'break'
+        _,_,span=self.geometry_thumb()
+        if span>0:self.command('moveto',max(0,min(1,(e.y-6-self.drag)/span))*(1-(self.last-self.first)))
+        return 'break'
+    def release(self,e):self.drag=None;self.paint();return 'break'
+    def key(self,delta,unit='units'):self.command('scroll',delta*(40 if unit=='units' else 1),unit);return 'break'
+    def jump(self,f):self.command('moveto',f);return 'break'
+
+
 class FluidCombo(tk.Canvas):
     """Canvas selector with keyboard access and animated, scrollable popup."""
     def __init__(self,parent,values=(),state='readonly',width=24,font=None,textvariable=None,**kw):
@@ -226,55 +307,132 @@ class FluidCombo(tk.Canvas):
             while len(text)>1 and f.measure(text+'…')>limit:text=text[:-1]
             text+='…'
         self.create_text(15,h/2,text=text,anchor='w',font=self.font,fill=TEXT if active else MUTED)
-        cy=h/2;dy=-1 if self.popup else 1;self.create_line(w-27,cy-3*dy,w-21,cy+3*dy,w-15,cy-3*dy,fill=MUTED,width=2,capstyle='round',joinstyle='round')
+        cy=h/2;dy=-1 if self.popup and not getattr(self,'_closing',False) else 1;self.create_line(w-27,cy-3*dy,w-21,cy+3*dy,w-15,cy-3*dy,fill=MUTED,width=2,capstyle='round',joinstyle='round')
     def toggle(self,event=None):
         if self.popup:self.dismiss();return 'break'
         if self.mode=='disabled' or not self.items:return 'break'
-        self.focus_set();root=self.winfo_toplevel();p=tk.Toplevel(root);p.withdraw();p.overrideredirect(True);p.configure(bg='#353e39');p.transient(root);self.popup=p
-        width=max(200,self.winfo_width());height=min(8,len(self.items))*30+12;x=min(self.winfo_rootx(),max(0,self.winfo_screenwidth()-width));below=self.winfo_rooty()+self.winfo_height()+6;y=below if below+height<=self.winfo_screenheight() else max(0,self.winfo_rooty()-height-6)
-        panel=tk.Frame(p,bg='#171b19');panel.pack(fill='both',expand=True,padx=1,pady=1)
-        lb=tk.Listbox(panel,bg='#171b19',fg=TEXT,selectbackground='#29453a',selectforeground=TEXT,highlightthickness=0,bd=0,activestyle='none',font=('Segoe UI',12),exportselection=False);lb.pack(side='left',fill='both',expand=True,padx=8,pady=6)
-        if len(self.items)>8:
-            sb=ttk.Scrollbar(panel,command=lb.yview);sb.pack(side='right',fill='y',pady=6);lb.configure(yscrollcommand=sb.set)
-        for item in self.items:lb.insert('end','  '+item)
-        idx=max(0,self.current());lb.selection_set(idx);lb.activate(idx);lb.see(idx)
-        def choose(e=None):
-            sel=lb.curselection()
-            if sel:self.set(self.items[sel[0]]);self.dismiss();self.event_generate('<<ComboboxSelected>>',when='tail')
-            return 'break'
-        lb.bind('<ButtonRelease-1>',choose);lb.bind('<Return>',choose);lb.bind('<Escape>',lambda e:self.dismiss());p.bind('<FocusOut>',lambda e:p.after_idle(lambda:self.dismiss() if self.popup is p and p.focus_get() is None else None));p.bind('<Button-1>',lambda e:self.dismiss() if e.widget is p else None)
-        self._geom=(width,height,x,y);p.geometry(f'{width}x{height}+{x}+{y}');p.deiconify();round_window(p);lb.focus_force();self.draw();self.animate_popup(True);return 'break'
+        self.focus_set();root=self.winfo_toplevel();p=tk.Toplevel(root);p.withdraw();p.overrideredirect(True);p.configure(bg='#171717');p.transient(root);self.popup=p;self._closing=False
+        self._row=40;self._pad=9;self._visible=min(7,len(self.items));height=self._visible*self._row+2*self._pad
+        f=tkfont.Font(root=self,font=self.font);width=min(max(220,min(600,max(f.measure(item) for item in self.items)+72)),self.winfo_screenwidth());x=max(0,min(self.winfo_rootx(),self.winfo_screenwidth()-width));below=self.winfo_rooty()+self.winfo_height()+7;self._direction=1 if below+height<=self.winfo_screenheight() else -1;y=below if self._direction==1 else max(0,self.winfo_rooty()-height-7)
+        self._geom=(width,height,x,y);self._index=max(0,self.current());self._hover=-1;self._offset=float(max(0,min(self._index,len(self.items)-self._visible)));self._wheel_target=self._offset;self._wheel_job=None
+        c=tk.Canvas(p,bg='#171717',highlightthickness=0,bd=0,takefocus=1);c.pack(fill='both',expand=True);self._menu=c
+        c.bind('<Motion>',self.menu_motion);c.bind('<Leave>',lambda e:self.menu_leave());c.bind('<Button-1>',self.menu_click)
+        for key in ('Up','Down','Home','End','Prior','Next'):c.bind('<'+key+'>',self.menu_key)
+        c.bind('<Return>',lambda e:self.choose(self._index));c.bind('<space>',lambda e:self.choose(self._index));c.bind('<Escape>',lambda e:self.dismiss());c.bind('<Tab>',lambda e:self.dismiss(False));c.bind('<Shift-Tab>',lambda e:self.dismiss(False))
+        for sequence in ('<MouseWheel>','<Button-4>','<Button-5>'):c.bind(sequence,self.menu_wheel)
+        p.bind('<FocusOut>',lambda e:p.after_idle(lambda:self.dismiss(False) if self.popup is p and p.focus_get() is not c else None))
+        p.geometry(f'{width}x{height}+{x}+{y}');self.paint_menu();p.deiconify();p.update_idletasks();shape_popup(p,width,height);c.focus_force();p.grab_set();self.draw();self.animate_popup(True);return 'break'
+    def paint_menu(self):
+        c=self._menu;w,h,_,_=self._geom;accent=ACCENTS.get(getattr(self._root(),'accent_name','Glacier'),GREEN);c.delete('all');c.create_polygon(rounded_points(1,1,w-2,h-2,16),smooth=True,fill='#191919',outline='#424242')
+        scroll=len(self.items)>self._visible;right=w-(17 if scroll else 8);font=tkfont.Font(root=self,font=self.font)
+        first=int(self._offset);fraction=self._offset-first
+        # Round rows; draw only visible options. Top and bottom masks keep the frame clean.
+        for i in range(first,min(len(self.items),first+self._visible+1)):
+            top=self._pad+(i-first-fraction)*self._row;bottom=top+self._row
+            if bottom<=self._pad or top>=h-self._pad:continue
+            y1=max(self._pad,top+2);y2=min(h-self._pad,bottom-2)
+            if y2>y1 and (i==self._index or i==self._hover or self.items[i]==self.get()):
+                c.create_polygon(rounded_points(8,y1,right,y2,10),smooth=True,fill=blend('#202020',accent,.16) if i==self._index or self.items[i]==self.get() else '#303030',outline=accent if i==self._index else '')
+            mid=top+self._row/2
+            if not self._pad+font.metrics('linespace')/2<=mid<=h-self._pad-font.metrics('linespace')/2:continue
+            label=self.items[i];limit=max(12,right-52)
+            if font.measure(label)>limit:
+                while len(label)>1 and font.measure(label+'…')>limit:label=label[:-1]
+                label+='…'
+            c.create_text(20,mid,text=label,font=self.font,fill=TEXT,anchor='w')
+            if self.items[i]==self.get():c.create_line(right-24,mid,right-19,mid+5,right-11,mid-5,fill=accent,width=2,capstyle='round',joinstyle='round')
+        if scroll:
+            track=h-2*self._pad;thumb=max(24,track*self._visible/len(self.items));pos=self._pad+(track-thumb)*self._offset/(len(self.items)-self._visible)
+            c.create_line(w-9,self._pad+3,w-9,h-self._pad-3,fill='#292929',width=4,capstyle='round');c.create_line(w-9,pos+3,w-9,pos+thumb-3,fill='#696969',width=5,capstyle='round')
+    def menu_hit(self,e):
+        w,h,_,_=self._geom
+        if not (8<=e.x<w-17 and self._pad<=e.y<h-self._pad):return -1
+        i=int(self._offset+(e.y-self._pad)/self._row);return i if i<len(self.items) else -1
+    def menu_motion(self,e):
+        i=self.menu_hit(e)
+        if i!=self._hover:self._hover=i;self.paint_menu()
+    def menu_leave(self):
+        self._hover=-1
+        if self.popup and not self._closing:self.paint_menu()
+    def menu_click(self,e):
+        if self._closing:return 'break'
+        w,h,_,_=self._geom
+        if not (0<=e.x<w and 0<=e.y<h):self.dismiss();return 'break'
+        if e.x>=w-17 and len(self.items)>self._visible:
+            self.menu_scroll((e.y-self._pad)/max(1,h-2*self._pad)*(len(self.items)-self._visible),absolute=True);return 'break'
+        i=self.menu_hit(e)
+        if i>=0:self.choose(i)
+        return 'break'
+    def menu_key(self,e):
+        if self._closing:return 'break'
+        key=e.keysym;last=len(self.items)-1
+        self._index=0 if key=='Home' else last if key=='End' else max(0,min(last,self._index+{'Up':-1,'Down':1,'Prior':-self._visible,'Next':self._visible}[key]))
+        self.menu_scroll(min(self._index,max(self._index-self._visible+1,self._offset)),absolute=True);self.paint_menu();return 'break'
+    def menu_wheel(self,e):
+        if not self._closing:self.menu_scroll(wheel_steps(e)*2)
+        return 'break'
+    def menu_scroll(self,delta,absolute=False):
+        target=delta if absolute else self._wheel_target+delta;self._wheel_target=max(0,min(len(self.items)-self._visible,target))
+        if self._wheel_job:
+            self.after_cancel(self._wheel_job);self._wheel_job=None
+        start=self._offset;t0=time.monotonic()
+        def tick():
+            self._wheel_job=None
+            if not self.popup or self._closing:return
+            t=min(1,(time.monotonic()-t0)/.16) if motion_allowed(self) else 1
+            self._offset=start+(self._wheel_target-start)*(1-(1-t)**3);self.paint_menu()
+            if t<1:self._wheel_job=self.after(16,tick)
+        tick()
+    def choose(self,index):
+        if not self.popup or self._closing:return 'break'
+        self.set(self.items[index]);self.dismiss();self.event_generate('<<ComboboxSelected>>',when='tail');return 'break'
     def animate_popup(self,opening):
         p=self.popup
         if not p:return
         if self._animation:
-            try:self.after_cancel(self._animation)
-            except tk.TclError:pass
-        if not motion_allowed(self):
-            if not opening:self.dismiss(False)
-            return
-        width,height,x,y=self._geom;start=time.monotonic();duration=.18 if opening else .14
+            self.after_cancel(self._animation);self._animation=None
+        width,height,x,y=self._geom;start=time.monotonic();duration=.20 if opening else .15
+        try:initial=0 if opening else float(p.attributes('-alpha'))
+        except (tk.TclError,ValueError,TypeError):initial=1
         def tick():
+            self._animation=None
             if self.popup is not p:return
-            t=min(1,(time.monotonic()-start)/duration);ease=1-(1-t)**3;f=ease if opening else 1-ease
-            try:p.attributes('-alpha',max(.05,f));p.geometry(f'{width}x{height}+{x}+{y+round(7*(1-f))}')
+            t=min(1,(time.monotonic()-start)/duration) if motion_allowed(self) else 1;ease=1-(1-t)**3;f=ease if opening else initial*(1-ease)
+            try:p.attributes('-alpha',max(.06,f));p.geometry(f'{width}x{height}+{x}+{max(0,y-round(self._direction*7*(1-f)))}')
             except tk.TclError:pass
             if t<1:self._animation=self.after(16,tick)
             elif not opening:self.dismiss(False)
-            else:self._animation=None
         tick()
     def dismiss(self,animate=True):
-        if not self.popup:return
-        if animate and motion_allowed(self):self.animate_popup(False);return
-        p=self.popup;self.popup=None
-        if self._animation:
-            try:self.after_cancel(self._animation)
-            except tk.TclError:pass
-            self._animation=None
-        try:p.destroy()
+        if not self.popup:return 'break'
+        p=self.popup
+        if animate and self._closing:return 'break'
+        if animate and motion_allowed(self):self._closing=True;self.draw();self.animate_popup(False);return 'break'
+        self.popup=None
+        for name in ('_animation','_wheel_job'):
+            job=getattr(self,name,None)
+            if job:
+                try:self.after_cancel(job)
+                except tk.TclError:pass
+                setattr(self,name,None)
+        try:
+            if p.grab_current()==p:p.grab_release()
+            focus=p.focus_get();restore=focus is getattr(self,'_menu',None)
+            p.destroy()
+            if restore and self.winfo_viewable():self.focus_set()
         except tk.TclError:pass
         try:self.draw()
         except tk.TclError:pass
+        return 'break'
+
+
+class EditableProcess(tk.Frame):
+    def __init__(self,parent):
+        super().__init__(parent,bg=BG);self.var=tk.StringVar(master=self)
+        self.entry=tk.Entry(self,textvariable=self.var,bg='#171717',fg=TEXT,insertbackground=TEXT,relief='flat',font=('Segoe UI',11),highlightthickness=1,highlightbackground=LINE);self.entry.pack(side='left',fill='both',expand=True,ipady=6)
+        self.selector=FluidCombo(self,values=['FortniteClient-Win64-Shipping.exe','RobloxPlayerBeta.exe','Minecraft.Windows.exe'],width=9);self.selector.set('Games');self.selector.pack(side='right',padx=(5,0));self.selector.bind('<<ComboboxSelected>>',lambda e:self.set(self.selector.get()))
+    def get(self):return self.var.get()
+    def set(self,value):self.var.set(value);self.selector.set('Games')
 
 
 class RoundButton(tk.Canvas):
@@ -710,7 +868,7 @@ class App(tk.Tk):
         self.status=self.label(main,'Initializing telemetry…',10,MUTED,anchor='w'); self.status.pack(side='bottom',fill='x',pady=(10,0))
         holder=tk.Frame(main,bg=BG);holder.pack(fill='both',expand=True)
         self.viewport=Starfield(holder,count=100);self.viewport.pack(side='left',fill='both',expand=True)
-        sb=ttk.Scrollbar(holder,orient='vertical',command=self.viewport.yview);sb.pack(side='right',fill='y');self.viewport.config(yscrollcommand=sb.set)
+        self.page_scroller=SmoothScroll(self.viewport);sb=RoundedScrollbar(holder,command=self.page_scroller.direct);sb._cc_scroller=self.page_scroller;sb.pack(side='right',fill='y');self.viewport.config(yscrollcommand=sb.set)
         self.host=tk.Frame(self.viewport,bg=BG);self.host_window=self.viewport.create_window(0,0,window=self.host,anchor='nw')
         self.viewport.bind('<Configure>',lambda e:self.fit_page(),add='+')
         self.bind_all('<MouseWheel>',self.scroll_page,add='+');self.bind_all('<Button-4>',self.scroll_page,add='+');self.bind_all('<Button-5>',self.scroll_page,add='+')
@@ -726,13 +884,15 @@ class App(tk.Tk):
     def layout_tick(self):
         if not self.stop.is_set():self.fit_page();self.after(300,self.layout_tick)
     def scroll_page(self,e):
-        # Text boxes, list controls and independent scrollbars keep their own scrolling.
-        if isinstance(e.widget,(tk.Text,ttk.Treeview,tk.Scale,ttk.Combobox,FluidCombo,tk.Listbox,ttk.Scrollbar)):return
-        if not self.viewport.winfo_ismapped():return
-        x,y=self.winfo_pointerxy();v=self.viewport
-        if not (v.winfo_rootx()<=x<v.winfo_rootx()+v.winfo_width() and v.winfo_rooty()<=y<v.winfo_rooty()+v.winfo_height()):return
-        delta=-1 if getattr(e,'num',None)==4 else 1 if getattr(e,'num',None)==5 else -1 if e.delta>0 else 1
-        v.yview_scroll(delta*3,'units')
+        # Keep text, tables and sliders independent; wheel over a closed selector scrolls its page.
+        if isinstance(e.widget,(tk.Text,ttk.Treeview,tk.Scale,ttk.Combobox,tk.Listbox,ttk.Scrollbar)):return
+        w=e.widget
+        while w is not None:
+            scroller=getattr(w,'_cc_scroller',None)
+            if scroller:scroller.wheel(wheel_steps(e));return 'break'
+            if w is self.viewport:
+                self.page_scroller.wheel(wheel_steps(e));return 'break'
+            w=getattr(w,'master',None)
     def show(self,n):
         for p in self.pages.values(): p.pack_forget()
         self.pages[n].pack(fill='both',expand=True,padx=8,pady=8); self.heading.config(text=n.title()); self.page=n
@@ -744,7 +904,7 @@ class App(tk.Tk):
             b=RoundButton(self.subnav,name.title(),lambda x=name:self.show(x));b.config(height=39);b.grid(row=i//4,column=i%4,padx=(0,8),pady=4,sticky='ew');self.subnav.columnconfigure(i%4,weight=1);self.nav[name]=b
         for k,b in self.group_buttons.items():b.config(bg='#222222' if k==group else '#101010',fg=ACCENTS[self.accent_name] if k==group else MUTED)
         for k,b in self.nav.items(): b.config(bg=LINE if k==n else SIDE,fg=ACCENTS[self.accent_name] if k==n else MUTED)
-        self.viewport.yview_moveto(0);self.after_idle(self.fit_page)
+        self.page_scroller.cancel();self.viewport.yview_moveto(0);self.after_idle(self.fit_page)
         if n=='Session lab':self.update_session()
         if n=='Hardware':self.draw_cores()
         if n=='Network':self.refresh_adapters()
@@ -866,7 +1026,7 @@ class App(tk.Tk):
         if save:self.save_prefs()
     def frame_lab(self):
         p=self.pages['Frame lab']; self.section(p,'Frame analysis','Capture real presentation intervals with the official PresentMon console executable, or import its v1 CSV. Results after recording; the optional HUD shows arriving live FPS during capture.')
-        r=tk.Frame(p,bg=BG);r.pack(fill='x');self.capture_target=ttk.Combobox(r,values=['FortniteClient-Win64-Shipping.exe','RobloxPlayerBeta.exe','Minecraft.Windows.exe'],width=32);self.capture_target.set('FortniteClient-Win64-Shipping.exe');self.capture_target.pack(side='left',fill='x',expand=True);self.capture_length=FluidCombo(r,state='readonly',values=[15,30,60,120],width=5);self.capture_length.set('30');self.capture_length.pack(side='left',padx=6);self.capture_btn=self.btn(r,'Record FPS',self.start_capture,True);self.capture_btn.pack(side='left');self.btn(r,'Select PresentMon',self.choose_presentmon).pack(side='left',padx=6)
+        r=tk.Frame(p,bg=BG);r.pack(fill='x');self.capture_target=EditableProcess(r);self.capture_target.set('FortniteClient-Win64-Shipping.exe');self.capture_target.pack(side='left',fill='x',expand=True);self.capture_length=FluidCombo(r,state='readonly',values=[15,30,60,120],width=5);self.capture_length.set('30');self.capture_length.pack(side='left',padx=6);self.capture_btn=self.btn(r,'Record FPS',self.start_capture,True);self.capture_btn.pack(side='left');self.btn(r,'Select PresentMon',self.choose_presentmon).pack(side='left',padx=6)
         self.capture_note=self.label(p,'Capture duration in seconds • 5-second start delay • choose the official console EXE.',9,MUTED,anchor='w',wraplength=780,justify='left');self.capture_note.pack(fill='x',pady=5)
         r=tk.Frame(p,bg=BG); r.pack(fill='x'); self.frame_import_btn=self.btn(r,'Import capture CSV',self.import_frames,True); self.frame_import_btn.pack(side='left'); self.frame_selector=FluidCombo(r,state='readonly',width=43); self.frame_selector.pack(side='left',fill='x',expand=True,padx=8); self.frame_selector.bind('<<ComboboxSelected>>',lambda e:self.update_frames())
         row=tk.Frame(p,bg=BG); row.pack(fill='x',pady=12); self.frame_cards={}
@@ -1815,7 +1975,7 @@ class GenesisApp(InfinityApp):
         choices=self.groups[group];display={v.title():v for v in choices};selector=FluidCombo(self.subnav,state='readonly',values=list(display),width=26,font=('Segoe UI',12));selector.set(n.title());selector.pack(side='left',ipady=3);selector.bind('<<ComboboxSelected>>',lambda e:self.show(display[selector.get()]))
         self.btn(self.subnav,'Find a tool',self.tool_library).pack(side='right')
         for k,b in self.group_buttons.items():b.config(bg='#242424' if k==group else '#101010',fg=ACCENTS[self.accent_name] if k==group else MUTED)
-        self.viewport.yview_moveto(0);self.after_idle(self.fit_page)
+        self.page_scroller.cancel();self.viewport.yview_moveto(0);self.after_idle(self.fit_page)
         callbacks={'Session lab':self.update_session,'Hardware':self.draw_cores,'Network':self.refresh_adapters,'Optimize':self.refresh_power,'Intelligence':self.refresh_intelligence,'Network watch':self.refresh_watch,'Performance':self.update_performance_mode,'Benchmark lab':self.refresh_benchmarks,'Restore center':self.refresh_restore,'Connection intelligence':self.refresh_connection}
         if n in callbacks:callbacks[n]()
         if n=='Smart boost' and hasattr(self,'boost_canvas'):self.draw_boost()
@@ -2117,7 +2277,7 @@ class FluidityApp(AccessibilityApp):
         if self.model_window and self.model_window.winfo_exists():self.model_window.lift();return
         w=tk.Toplevel(self);self.model_window=w;w.title('COMMAND AI / Model library');w.configure(bg=BG);w.geometry('740x680');w.minsize(600,520);w.transient(self);self.after(100,lambda:round_window(w) if w.winfo_exists() else None)
         header=tk.Frame(w,bg=BG,padx=24,pady=18);header.pack(fill='x');self.label(header,'✦  Model library',23,TEXT).pack(anchor='w');self.label(header,'Choose a local model. Smaller models typically respond faster.',11,MUTED,wraplength=650).pack(anchor='w',pady=8)
-        outer=tk.Frame(w,bg=BG);outer.pack(fill='both',expand=True,padx=24);canvas=tk.Canvas(outer,bg=BG,bd=0,highlightthickness=0);canvas.pack(side='left',fill='both',expand=True);sb=ttk.Scrollbar(outer,command=canvas.yview);sb.pack(side='right',fill='y');canvas.config(yscrollcommand=sb.set);body=tk.Frame(canvas,bg=BG);item=canvas.create_window(0,0,anchor='nw',window=body);body.bind('<Configure>',lambda e:canvas.configure(scrollregion=canvas.bbox('all')));canvas.bind('<Configure>',lambda e:canvas.itemconfigure(item,width=e.width));self.model_rows=[]
+        outer=tk.Frame(w,bg=BG);outer.pack(fill='both',expand=True,padx=24);canvas=tk.Canvas(outer,bg=BG,bd=0,highlightthickness=0);canvas.pack(side='left',fill='both',expand=True);canvas._cc_scroller=SmoothScroll(canvas);sb=RoundedScrollbar(outer,command=canvas._cc_scroller.direct);sb._cc_scroller=canvas._cc_scroller;sb.pack(side='right',fill='y');canvas.config(yscrollcommand=sb.set);body=tk.Frame(canvas,bg=BG);item=canvas.create_window(0,0,anchor='nw',window=body);body.bind('<Configure>',lambda e:canvas.configure(scrollregion=canvas.bbox('all')));canvas.bind('<Configure>',lambda e:canvas.itemconfigure(item,width=e.width));self.model_rows=[]
         for tag,mode,desc in MODEL_LIBRARY:
             b=self.panel(body,14);r=tk.Frame(b,bg=CARD);r.pack(fill='x');l=tk.Frame(r,bg=CARD);l.pack(side='left',fill='x',expand=True);self.label(l,tag,13,TEXT,CARD).pack(anchor='w');self.label(l,mode+'  •  '+desc,10,MUTED,CARD).pack(anchor='w',pady=(4,0));btn=self.btn(r,'Install',lambda t=tag:self.install_model(t));btn.pack(side='right');self.model_rows.append((tag,btn))
         foot=tk.Frame(w,bg=CARD,padx=20,pady=12);foot.pack(fill='x');self.pull_status=self.label(foot,'Downloads use your own local Ollama service.',11,MUTED,CARD,wraplength=650,justify='left');self.pull_status.pack(anchor='w',pady=(0,8));self.btn(foot,'Refresh installed',self.detect_models).pack(side='left');self.btn(foot,'Stop download',self.stop_pull).pack(side='right');self.refresh_model_rows()
@@ -2449,7 +2609,7 @@ class TaskTile(RoundButton):
 class AscensionApp(PerformancePersonalizationApp):
     def __init__(self):
         self.simple_ready=False;self.back_stack=[];self.search_tiles={}
-        super().__init__();self.title('Command Center | ASCENSION 4.0 Foundation');self.after(250,self.home_tick)
+        super().__init__();self.title('Command Center | ASCENSION 4.0 Foundation · Fluid controls');self.after(250,self.home_tick)
     def make_ui(self):
         super().make_ui()
         self.foundation_pages()
@@ -2529,7 +2689,7 @@ class AscensionApp(PerformancePersonalizationApp):
         if n!='Start':self.btn(self.subnav,'‹ Back',self.go_back).pack(side='left',padx=(0,10))
         self.label(self.subnav,'Home' if n=='Start' else ('Home  /  '+GROUP_TITLES[g]),10,MUTED).pack(side='left');self.btn(self.subnav,'Search tools  Ctrl+K',self.open_search).pack(side='right')
         for k,b in self.group_buttons.items():b.config(bg='#20332a' if k==g else '#101010',fg=ACCENTS[self.accent_name] if k==g else MUTED)
-        self.viewport.yview_moveto(0);self.after_idle(self.fit_page)
+        self.page_scroller.cancel();self.viewport.yview_moveto(0);self.after_idle(self.fit_page)
         callbacks={'Session lab':self.update_session,'Hardware':self.draw_cores,'Network':self.refresh_adapters,'Optimize':self.refresh_power,'Intelligence':self.refresh_intelligence,'Network watch':self.refresh_watch,'Performance':self.update_performance_mode,'Benchmark lab':self.refresh_benchmarks,'Restore center':self.refresh_restore,'Connection intelligence':self.refresh_connection,'Smart boost':self.draw_boost}
         if n in callbacks:callbacks[n]()
         if n in ('Mouse controls','Keyboard controls'):self.read_inputs(n)
